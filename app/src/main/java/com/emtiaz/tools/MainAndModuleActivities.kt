@@ -12,6 +12,7 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.*
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import java.util.UUID
 
@@ -19,7 +20,6 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var tvProxyStatus: TextView
     private lateinit var tvUnlockStatus: TextView
-    private lateinit var cardUnlock: LinearLayout
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -37,13 +37,11 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(18), dp(28), dp(18), dp(24))
         }
 
-        // Animated Engine Gear Logo
         val logoView = EngineLogoView(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(130), dp(130))
         }
         container.addView(logoView)
 
-        // Shimmer Title: EMTIAZ TOOLS
         val titleView = ShimmerTitleView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
@@ -51,7 +49,6 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(titleView)
 
-        // Large Browser Settings Box
         val settingsBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = makeRoundedBg(
@@ -68,17 +65,15 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        val boxHeader = TextView(this).apply {
+        settingsBox.addView(TextView(this).apply {
             text = "Browser Settings"
             textSize = 18f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#E2E8F0"))
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, dp(18))
-        }
-        settingsBox.addView(boxHeader)
+        })
 
-        // Row 1: Instagram (Pink/Magenta) & Meta AI (Blue/Cyan)
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -112,7 +107,6 @@ class MainActivity : AppCompatActivity() {
         row1.addView(cardMetaAi, boxParams(leftMargin = dp(7)))
         settingsBox.addView(row1)
 
-        // Row 2: Proxy Connect (Green/Teal) & Unlock (Red)
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -132,13 +126,12 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(this, ProxyActivity::class.java))
         }
 
-        val (unlockCard, unlockBadge) = buildDashBoxWithStatus(
+        val (cardUnlock, unlockBadge) = buildDashBoxWithStatus(
             title = "Unlock",
             statusText = "Locked",
             c1 = Color.parseColor("#EF4444"),
             c2 = Color.parseColor("#991B1B")
         )
-        cardUnlock = unlockCard
         tvUnlockStatus = unlockBadge
         cardUnlock.setOnClickListener {
             if (StorageManager.isUnlocked(this)) {
@@ -204,8 +197,7 @@ class MainActivity : AppCompatActivity() {
             .create()
 
         dialog.setOnShowListener {
-            val btn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-            btn.setOnClickListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val entered = input.text.toString().trim()
                 if (entered == "emtiaz12") {
                     StorageManager.setUnlocked(this, true)
@@ -290,11 +282,36 @@ class ModuleActivity : AppCompatActivity() {
     private var accentStart = 0
     private var accentEnd = 0
     private var selectedThreads = 2
+    private var desktopMode = false
 
     private val threadButtons = mutableListOf<TextView>()
+    private lateinit var btnPhoneMode: TextView
+    private lateinit var btnDesktopMode: TextView
     private lateinit var scriptsContainer: LinearLayout
     private lateinit var accountsContainer: LinearLayout
     private lateinit var btnOnOff: Button
+
+    private val pickXpiLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val uri = result.data?.data ?: return@registerForActivityResult
+        Toast.makeText(this, "Installing .xpi...", Toast.LENGTH_SHORT).show()
+        GeckoRuntimeHolder.installXpiUri(
+            this,
+            uri,
+            onDone = { addon ->
+                if (addon != null) {
+                    val list = StorageManager.getAddons(this, moduleKey)
+                    list.removeAll { it.id == addon.id }
+                    list.add(addon)
+                    StorageManager.saveAddons(this, moduleKey, list)
+                    renderScripts()
+                    Toast.makeText(this, "Installed: ${addon.name}", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onErr = { err -> Toast.makeText(this, "Failed: $err", Toast.LENGTH_LONG).show() }
+        )
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -306,6 +323,7 @@ class ModuleActivity : AppCompatActivity() {
         accentStart = if (isInstagram) Color.parseColor("#EC4899") else Color.parseColor("#06B6D4")
         accentEnd = if (isInstagram) Color.parseColor("#9D174D") else Color.parseColor("#1D4ED8")
         selectedThreads = StorageManager.getThreads(this, moduleKey)
+        desktopMode = StorageManager.isDesktopMode(this, moduleKey)
 
         val root = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#0A0E17"))
@@ -315,7 +333,6 @@ class ModuleActivity : AppCompatActivity() {
             setPadding(dp(16), dp(18), dp(16), dp(28))
         }
 
-        // Top Bar
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -342,7 +359,7 @@ class ModuleActivity : AppCompatActivity() {
         val threadsCard = sectionCard()
         threadsCard.addView(sectionTitle("1. Threads (Separate Sessions)"))
         threadsCard.addView(TextView(this).apply {
-            text = "Select 1 to 10 browser tabs. Each tab keeps separate cookies & session."
+            text = "Select 1 to 10 tabs. Powered by GeckoView with isolated session cookies."
             textSize = 12f
             setTextColor(Color.parseColor("#94A3B8"))
             setPadding(0, 0, 0, dp(10))
@@ -380,33 +397,65 @@ class ModuleActivity : AppCompatActivity() {
         updateThreadSelection()
         content.addView(threadsCard)
 
-        // 2. Extensions / Scripts
-        val scriptsCard = sectionCard()
-        val scriptHeader = LinearLayout(this).apply {
+        // 2. Browser Mode (Phone / Desktop)
+        val modeCard = sectionCard()
+        modeCard.addView(sectionTitle("2. Browser Mode"))
+        val modeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        scriptHeader.addView(sectionTitle("2. Extensions / Scripts").apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        val btnAddScript = Button(this).apply {
-            text = "+ Add"
-            setTextColor(Color.WHITE)
-            background = makeRoundedBg(accentStart, accentEnd, dp(8).toFloat())
-            setOnClickListener { showScriptDialog(null) }
-        }
-        scriptHeader.addView(btnAddScript)
-        scriptsCard.addView(scriptHeader)
-        scriptsContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
             setPadding(0, dp(8), 0, 0)
         }
+        btnPhoneMode = TextView(this).apply {
+            text = "Phone Mode"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(8) }
+            setOnClickListener {
+                desktopMode = false
+                StorageManager.setDesktopMode(this@ModuleActivity, moduleKey, false)
+                updateModeSelection()
+            }
+        }
+        btnDesktopMode = TextView(this).apply {
+            text = "Desktop Mode"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f)
+            setOnClickListener {
+                desktopMode = true
+                StorageManager.setDesktopMode(this@ModuleActivity, moduleKey, true)
+                updateModeSelection()
+            }
+        }
+        modeRow.addView(btnPhoneMode)
+        modeRow.addView(btnDesktopMode)
+        modeCard.addView(modeRow)
+        updateModeSelection()
+        content.addView(modeCard)
+
+        // 3. Extensions / Scripts & .xpi
+        val scriptsCard = sectionCard()
+        scriptsCard.addView(sectionTitle("3. Extensions / Scripts"))
+        val extActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        val btnAddScript = smallActionBtn("+ Add Script", accentStart) { showScriptDialog(null) }
+        val btnAddXpi = smallActionBtn("+ Add .xpi", Color.parseColor("#7C3AED")) { showInstallXpiDialog() }
+        extActions.addView(btnAddScript, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(8) })
+        extActions.addView(btnAddXpi, LinearLayout.LayoutParams(0, dp(40), 1f))
+        scriptsCard.addView(extActions)
+
+        scriptsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scriptsCard.addView(scriptsContainer)
         content.addView(scriptsCard)
 
-        // 3. ON / OFF Button
+        // 4. Browser Control (ON/OFF)
         val powerCard = sectionCard()
-        powerCard.addView(sectionTitle("3. Browser Control"))
+        powerCard.addView(sectionTitle("4. Browser Control"))
         btnOnOff = Button(this).apply {
             textSize = 16f
             setTypeface(null, Typeface.BOLD)
@@ -424,6 +473,7 @@ class ModuleActivity : AppCompatActivity() {
                         Intent(this@ModuleActivity, WorkspaceActivity::class.java)
                             .putExtra("module", moduleKey)
                             .putExtra("threads", selectedThreads)
+                            .putExtra("desktop", desktopMode)
                             .putExtra("url", targetUrl)
                     )
                 } else {
@@ -436,9 +486,9 @@ class ModuleActivity : AppCompatActivity() {
         powerCard.addView(btnOnOff)
         content.addView(powerCard)
 
-        // 4. Your Accounts Table
+        // 5. Your Accounts Table
         val accCard = sectionCard()
-        accCard.addView(sectionTitle("4. Your Accounts"))
+        accCard.addView(sectionTitle("5. Your Accounts"))
         val accActions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(8), 0, dp(10))
@@ -478,6 +528,19 @@ class ModuleActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateModeSelection() {
+        btnPhoneMode.background = if (!desktopMode) {
+            makeRoundedBg(accentStart, accentEnd, dp(10).toFloat())
+        } else {
+            makeRoundedBg(Color.parseColor("#1E293B"), Color.parseColor("#1E293B"), dp(10).toFloat())
+        }
+        btnDesktopMode.background = if (desktopMode) {
+            makeRoundedBg(accentStart, accentEnd, dp(10).toFloat())
+        } else {
+            makeRoundedBg(Color.parseColor("#1E293B"), Color.parseColor("#1E293B"), dp(10).toFloat())
+        }
+    }
+
     private fun updateOnOffButton() {
         val on = StorageManager.isModuleRunning(this, moduleKey)
         btnOnOff.text = if (on) "STATUS: ON (Tap to Turn OFF)" else "STATUS: OFF (Tap to Turn ON)"
@@ -488,17 +551,67 @@ class ModuleActivity : AppCompatActivity() {
         }
     }
 
+    private fun showInstallXpiDialog() {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(4))
+        }
+        val etUrl = EditText(this).apply {
+            hint = "Paste .xpi URL (or pick file below)"
+        }
+        layout.addView(etUrl)
+
+        AlertDialog.Builder(this)
+            .setTitle("Install Firefox .xpi Extension")
+            .setView(layout)
+            .setPositiveButton("Install URL") { _, _ ->
+                val url = etUrl.text.toString().trim()
+                if (url.isEmpty()) {
+                    Toast.makeText(this, "Enter URL or pick file", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                Toast.makeText(this, "Installing .xpi...", Toast.LENGTH_SHORT).show()
+                GeckoRuntimeHolder.installXpiUrl(
+                    this,
+                    url,
+                    onDone = { addon ->
+                        if (addon != null) {
+                            val list = StorageManager.getAddons(this, moduleKey)
+                            list.removeAll { it.id == addon.id }
+                            list.add(addon)
+                            StorageManager.saveAddons(this, moduleKey, list)
+                            renderScripts()
+                            Toast.makeText(this, "Installed: ${addon.name}", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onErr = { err -> Toast.makeText(this, "Failed: $err", Toast.LENGTH_LONG).show() }
+                )
+            }
+            .setNeutralButton("Pick .xpi File") { _, _ ->
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
+                pickXpiLauncher.launch(intent)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun renderScripts() {
         scriptsContainer.removeAllViews()
         val list = StorageManager.getScripts(this, moduleKey)
-        if (list.isEmpty()) {
+        val addons = StorageManager.getAddons(this, moduleKey)
+
+        if (list.isEmpty() && addons.isEmpty()) {
             scriptsContainer.addView(TextView(this).apply {
-                text = "No scripts added yet."
+                text = "No scripts or .xpi add-ons added yet."
                 textSize = 13f
                 setTextColor(Color.parseColor("#64748B"))
             })
             return
         }
+
         list.forEach { item ->
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -520,7 +633,7 @@ class ModuleActivity : AppCompatActivity() {
                 setTextColor(Color.WHITE)
             })
             info.addView(TextView(this).apply {
-                text = "Site: ${item.targetSite}"
+                text = "Script | Site: ${item.targetSite}"
                 textSize = 12f
                 setTextColor(Color.parseColor("#94A3B8"))
             })
@@ -550,6 +663,48 @@ class ModuleActivity : AppCompatActivity() {
             row.addView(info)
             row.addView(toggle)
             row.addView(btnEdit)
+            row.addView(btnDel)
+            scriptsContainer.addView(row)
+        }
+
+        addons.forEach { addon ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = makeRoundedBg(Color.parseColor("#1E1B4B"), Color.parseColor("#0F172A"), dp(10).toFloat())
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) }
+            }
+            val info = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            info.addView(TextView(this).apply {
+                text = addon.name
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+            })
+            info.addView(TextView(this).apply {
+                text = ".xpi Extension Installed"
+                textSize = 12f
+                setTextColor(Color.parseColor("#C4B5FD"))
+            })
+            val btnDel = TextView(this).apply {
+                text = "Del"
+                setTextColor(Color.parseColor("#F87171"))
+                setPadding(dp(8), dp(6), dp(4), dp(6))
+                setOnClickListener {
+                    GeckoRuntimeHolder.uninstallAddon(this@ModuleActivity, addon.id) {
+                        addons.removeAll { it.id == addon.id }
+                        StorageManager.saveAddons(this@ModuleActivity, moduleKey, addons)
+                        renderScripts()
+                    }
+                }
+            }
+            row.addView(info)
             row.addView(btnDel)
             scriptsContainer.addView(row)
         }
