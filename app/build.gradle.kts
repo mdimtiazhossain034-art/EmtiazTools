@@ -5,14 +5,17 @@ plugins {
 
 android {
     namespace = "com.emtiaz.tools"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.emtiaz.tools"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0-test"
+        versionCode = 2
+        versionName = "2.0-gecko"
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
     }
 
     buildTypes {
@@ -35,5 +38,5 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
-    implementation("androidx.webkit:webkit:1.12.1")
+    implementation("org.mozilla.geckoview:geckoview-arm64-v8a:161.0.20261118180411")
 }
