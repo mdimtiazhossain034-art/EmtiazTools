@@ -1,6 +1,5 @@
 package com.emtiaz.tools
 
-import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
@@ -14,23 +13,19 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
-import android.webkit.*
+import android.webkit.URLUtil
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.webkit.ProfileStore
-import androidx.webkit.ProxyConfig
-import androidx.webkit.ProxyController
-import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
-import java.util.concurrent.Executor
+import org.mozilla.geckoview.*
+import java.io.File
+import java.io.FileOutputStream
 
 class ProxyActivity : AppCompatActivity() {
 
     private lateinit var tvStatus: TextView
     private lateinit var tvNotice: TextView
 
-    @SuppressLint("RequiresFeature")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = Color.parseColor("#0A0E17")
@@ -42,7 +37,6 @@ class ProxyActivity : AppCompatActivity() {
             setPadding(dp(18), dp(20), dp(18), dp(24))
         }
 
-        // Top Bar
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -83,7 +77,7 @@ class ProxyActivity : AppCompatActivity() {
         }
 
         val etHost = EditText(this).apply {
-            hint = "Proxy Host (e.g. 192.168.1.10)"
+            hint = "HTTP Proxy Host (e.g. 192.168.1.10)"
             setText(StorageManager.getProxyHost(this@ProxyActivity))
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748B"))
@@ -111,33 +105,16 @@ class ProxyActivity : AppCompatActivity() {
             setOnClickListener {
                 val h = etHost.text.toString().trim()
                 val p = etPort.text.toString().trim()
-                if (h.isEmpty() || p.isEmpty()) {
-                    Toast.makeText(this@ProxyActivity, "Enter Host and Port", Toast.LENGTH_SHORT).show()
+                if (h.isEmpty() || p.toIntOrNull() == null) {
+                    Toast.makeText(this@ProxyActivity, "Enter valid Host and Port", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
-                if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-                    tvNotice.text = "Your phone WebView does not support Proxy Override."
-                    tvNotice.visibility = View.VISIBLE
-                    return@setOnClickListener
-                }
-                try {
-                    val cfg = ProxyConfig.Builder().addProxyRule("$h:$p").build()
-                    ProxyController.getInstance().setProxyOverride(
-                        cfg,
-                        Executor { cmd -> runOnUiThread(cmd) },
-                        Runnable {
-                            StorageManager.saveProxy(this@ProxyActivity, h, p, true)
-                            updateStatusUi()
-                            tvNotice.text = "Proxy Connected: $h:$p"
-                            tvNotice.setTextColor(Color.parseColor("#34D399"))
-                            tvNotice.visibility = View.VISIBLE
-                        }
-                    )
-                } catch (e: Exception) {
-                    tvNotice.text = "Proxy failed: ${e.message}"
-                    tvNotice.setTextColor(Color.parseColor("#F87171"))
-                    tvNotice.visibility = View.VISIBLE
-                }
+                StorageManager.saveProxy(this@ProxyActivity, h, p, true)
+                GeckoRuntimeHolder.ensureReady(this@ProxyActivity)
+                updateStatusUi()
+                tvNotice.text = "HTTP Proxy Active: $h:$p"
+                tvNotice.setTextColor(Color.parseColor("#34D399"))
+                tvNotice.visibility = View.VISIBLE
             }
         }
 
@@ -153,19 +130,10 @@ class ProxyActivity : AppCompatActivity() {
                     etPort.text.toString(),
                     false
                 )
-                if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-                    ProxyController.getInstance().clearProxyOverride(
-                        Executor { cmd -> runOnUiThread(cmd) },
-                        Runnable {
-                            updateStatusUi()
-                            tvNotice.text = "Proxy Disconnected"
-                            tvNotice.setTextColor(Color.parseColor("#94A3B8"))
-                            tvNotice.visibility = View.VISIBLE
-                        }
-                    )
-                } else {
-                    updateStatusUi()
-                }
+                updateStatusUi()
+                tvNotice.text = "Proxy Disconnected"
+                tvNotice.setTextColor(Color.parseColor("#94A3B8"))
+                tvNotice.visibility = View.VISIBLE
             }
         }
 
@@ -176,9 +144,7 @@ class ProxyActivity : AppCompatActivity() {
         tvNotice = TextView(this).apply {
             textSize = 13f
             setPadding(0, dp(14), 0, 0)
-            visibility = if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) View.GONE else View.VISIBLE
-            text = if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) "" else "Notice: Your phone WebView does not support Proxy Override."
-            setTextColor(Color.parseColor("#FBBF24"))
+            visibility = View.GONE
         }
         card.addView(tvNotice)
 
@@ -202,24 +168,49 @@ class WorkspaceActivity : AppCompatActivity() {
 
     private var moduleKey = "meta_ai"
     private var threadCount = 1
+    private var desktopMode = false
     private var startUrl = "https://www.meta.ai"
 
     private val tabCards = mutableListOf<LinearLayout>()
-    private val webViews = mutableListOf<WebView>()
+    private val geckoViews = mutableListOf<GeckoView>()
+    private val geckoSessions = mutableListOf<GeckoSession>()
     private lateinit var gridContainer: LinearLayout
     private lateinit var scrollView: ScrollView
     private var maximizedIndex: Int? = null
 
-    private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingFileResult: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? = null
+    private var pendingFilePrompt: GeckoSession.PromptDelegate.FilePrompt? = null
+
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
-        pendingFileCallback?.onReceiveValue(uris)
-        pendingFileCallback = null
+        val res = pendingFileResult
+        val prompt = pendingFilePrompt
+        pendingFileResult = null
+        pendingFilePrompt = null
+        if (res == null || prompt == null) return@registerForActivityResult
+
+        val uri = result.data?.data
+        if (result.resultCode == RESULT_OK && uri != null) {
+            Thread {
+                try {
+                    val tempFile = File(cacheDir, "upload_${System.currentTimeMillis()}")
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(tempFile).use { out -> input.copyTo(out) }
+                    }
+                    val fileUri = Uri.fromFile(tempFile)
+                    runOnUiThread {
+                        res.complete(prompt.confirm(this@WorkspaceActivity, fileUri))
+                    }
+                } catch (_: Exception) {
+                    runOnUiThread { res.complete(prompt.dismiss()) }
+                }
+            }.start()
+        } else {
+            res.complete(prompt.dismiss())
+        }
     }
 
-    @SuppressLint("SetJavaScriptEnabled", "RequiresFeature")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = Color.parseColor("#0A0E17")
@@ -227,25 +218,34 @@ class WorkspaceActivity : AppCompatActivity() {
 
         moduleKey = intent.getStringExtra("module") ?: "meta_ai"
         threadCount = intent.getIntExtra("threads", 1).coerceIn(1, 10)
+        desktopMode = intent.getBooleanExtra("desktop", false)
         startUrl = intent.getStringExtra("url") ?: "https://www.meta.ai"
 
-        applySavedProxyIfEnabled()
+        GeckoRuntimeHolder.currentModule = moduleKey
+        GeckoRuntimeHolder.currentZoom = when {
+            threadCount == 1 && !desktopMode -> 0.90
+            threadCount == 1 && desktopMode -> 0.65
+            desktopMode -> 0.50
+            else -> 0.65
+        }
+        val runtime = GeckoRuntimeHolder.ensureReady(this)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0A0E17"))
         }
 
-        // Top Bar
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#111827"))
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
+        val modLabel = if (moduleKey == "instagram") "Instagram" else "Meta AI"
+        val modeLabel = if (desktopMode) "Desktop" else "Phone"
         val tvModName = TextView(this).apply {
-            text = if (moduleKey == "instagram") "Instagram ($threadCount Tabs)" else "Meta AI ($threadCount Tabs)"
-            textSize = 16f
+            text = "$modLabel ($threadCount Tabs | $modeLabel)"
+            textSize = 15f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -261,18 +261,6 @@ class WorkspaceActivity : AppCompatActivity() {
         topBar.addView(btnStop)
         root.addView(topBar)
 
-        // Honest Multi-Profile Support Notice
-        val multiProfileSupported = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
-        if (!multiProfileSupported) {
-            root.addView(TextView(this).apply {
-                text = "Notice: Your phone WebView does not support separate tab sessions; tabs may share cookies."
-                textSize = 12f
-                setTextColor(Color.parseColor("#FDE047"))
-                setBackgroundColor(Color.parseColor("#422006"))
-                setPadding(dp(12), dp(6), dp(12), dp(6))
-            })
-        }
-
         scrollView = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
@@ -285,17 +273,22 @@ class WorkspaceActivity : AppCompatActivity() {
             setPadding(dp(6), dp(6), dp(6), dp(12))
         }
 
-        buildGridTabs(multiProfileSupported)
+        buildGridTabs(runtime)
         scrollView.addView(gridContainer)
         root.addView(scrollView)
         setContentView(root)
     }
 
-    @SuppressLint("SetJavaScriptEnabled", "RequiresFeature")
-    private fun buildGridTabs(multiProfileSupported: Boolean) {
+    private fun buildGridTabs(runtime: GeckoRuntime) {
         val cols = if (threadCount == 1) 1 else 2
-        val normalHeight = if (threadCount == 1) dp(560) else dp(370)
+        val normalHeight = if (threadCount == 1) dp(560) else dp(380)
         var currentRow: LinearLayout? = null
+
+        val customUa = if (desktopMode) {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0"
+        } else {
+            "Mozilla/5.0 (Android 14; Mobile; rv:132.0) Gecko/132.0 Firefox/132.0"
+        }
 
         for (i in 0 until threadCount) {
             if (i % cols == 0) {
@@ -319,24 +312,24 @@ class WorkspaceActivity : AppCompatActivity() {
                 }
             }
 
-            // Create WebView & assign separate profile BEFORE any navigation
-            val webView = WebView(this)
-            if (multiProfileSupported) {
-                val pName = "emtiaz_${moduleKey}_tab_${i + 1}"
-                ProfileStore.getInstance().getOrCreateProfile(pName)
-                WebViewCompat.setProfile(webView, pName)
+            val sessionSettings = GeckoSessionSettings.Builder()
+                .contextId("emtiaz_${moduleKey}_tab_${i + 1}")
+                .userAgentMode(
+                    if (desktopMode) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                    else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
+                )
+                .userAgentOverride(customUa)
+                .usePrivateMode(false)
+                .build()
+
+            val session = GeckoSession(sessionSettings)
+            val geckoView = GeckoView(this).apply {
+                setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+                )
             }
 
-            webView.settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                allowFileAccess = true
-                allowContentAccess = true
-                useWideViewPort = true
-                loadWithOverviewMode = true
-            }
-
-            // Toolbar: Tab #, Back, Forward, Reload, Maximize/Restore
             val navBar = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -350,9 +343,11 @@ class WorkspaceActivity : AppCompatActivity() {
                 setTextColor(Color.parseColor("#38BDF8"))
                 setPadding(dp(4), 0, dp(6), 0)
             }
-            val btnB = navBtn("<") { if (webView.canGoBack()) webView.goBack() }
-            val btnF = navBtn(">") { if (webView.canGoForward()) webView.goForward() }
-            val btnR = navBtn("R") { webView.reload() }
+            var canBack = false
+            var canFwd = false
+            val btnB = navBtn("<") { if (canBack) session.goBack() }
+            val btnF = navBtn(">") { if (canFwd) session.goForward() }
+            val btnR = navBtn("R") { session.reload() }
             val btnMax = navBtn("Max") { toggleMaximize(i) }
 
             navBar.addView(tvTabNum)
@@ -365,7 +360,6 @@ class WorkspaceActivity : AppCompatActivity() {
             navBar.addView(btnMax)
             card.addView(navBar)
 
-            // Address / Search Bar
             val addrBar = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -389,11 +383,11 @@ class WorkspaceActivity : AppCompatActivity() {
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.parseColor("#38BDF8"))
                 setPadding(dp(8), dp(4), dp(4), dp(4))
-                setOnClickListener { loadInputUrl(webView, etUrl.text.toString()) }
+                setOnClickListener { loadInputUrl(session, etUrl.text.toString()) }
             }
             etUrl.setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_GO) {
-                    loadInputUrl(webView, etUrl.text.toString())
+                    loadInputUrl(session, etUrl.text.toString())
                     true
                 } else false
             }
@@ -401,7 +395,6 @@ class WorkspaceActivity : AppCompatActivity() {
             addrBar.addView(btnGo)
             card.addView(addrBar)
 
-            // Loading Progress Bar
             val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
                 max = 100
                 visibility = View.GONE
@@ -409,75 +402,88 @@ class WorkspaceActivity : AppCompatActivity() {
             }
             card.addView(progressBar)
 
-            // WebView Clients
-            webView.webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    super.onPageFinished(view, url)
-                    if (url != null) {
-                        etUrl.setText(url)
-                        injectMatchingScripts(view, url)
+            session.navigationDelegate = object : GeckoSession.NavigationDelegate {
+                override fun onLocationChange(
+                    s: GeckoSession,
+                    url: String?,
+                    perms: MutableList<GeckoSession.PermissionDelegate.ContentPermission>,
+                    hasUserGesture: Boolean
+                ) {
+                    if (url != null) etUrl.setText(url)
+                }
+
+                override fun onCanGoBack(s: GeckoSession, canGoBack: Boolean) {
+                    canBack = canGoBack
+                }
+
+                override fun onCanGoForward(s: GeckoSession, canGoForward: Boolean) {
+                    canFwd = canGoForward
+                }
+            }
+
+            session.progressDelegate = object : GeckoSession.ProgressDelegate {
+                override fun onProgressChange(s: GeckoSession, progress: Int) {
+                    progressBar.progress = progress
+                    progressBar.visibility = if (progress in 1..99) View.VISIBLE else View.GONE
+                }
+            }
+
+            session.contentDelegate = object : GeckoSession.ContentDelegate {
+                override fun onExternalResponse(s: GeckoSession, response: WebResponse) {
+                    try {
+                        val url = response.uri
+                        val fileName = URLUtil.guessFileName(url, null, null)
+                        val req = DownloadManager.Request(Uri.parse(url)).apply {
+                            setTitle(fileName)
+                            setDescription("Downloading...")
+                            setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                            try {
+                                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                            } catch (_: SecurityException) {
+                                setDestinationInExternalFilesDir(this@WorkspaceActivity, Environment.DIRECTORY_DOWNLOADS, fileName)
+                            }
+                        }
+                        val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                        dm.enqueue(req)
+                        Toast.makeText(this@WorkspaceActivity, "Downloading: $fileName", Toast.LENGTH_SHORT).show()
+                    } catch (_: Exception) {
+                        Toast.makeText(this@WorkspaceActivity, "Download failed", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
 
-            webView.webChromeClient = object : WebChromeClient() {
-                override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                    progressBar.progress = newProgress
-                    progressBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
-                }
-
-                override fun onShowFileChooser(
-                    webView: WebView?,
-                    filePathCallback: ValueCallback<Array<Uri>>?,
-                    fileChooserParams: FileChooserParams?
-                ): Boolean {
-                    pendingFileCallback?.onReceiveValue(null)
-                    pendingFileCallback = filePathCallback
-                    return try {
-                        val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+            session.promptDelegate = object : GeckoSession.PromptDelegate {
+                override fun onFilePrompt(
+                    s: GeckoSession,
+                    prompt: GeckoSession.PromptDelegate.FilePrompt
+                ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
+                    pendingFileResult?.complete(pendingFilePrompt?.dismiss())
+                    val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                    pendingFileResult = result
+                    pendingFilePrompt = prompt
+                    try {
+                        val pickIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
                             addCategory(Intent.CATEGORY_OPENABLE)
                             type = "*/*"
                         }
-                        fileChooserLauncher.launch(intent)
-                        true
-                    } catch (e: Exception) {
-                        pendingFileCallback = null
-                        false
+                        fileChooserLauncher.launch(pickIntent)
+                    } catch (_: Exception) {
+                        pendingFileResult = null
+                        pendingFilePrompt = null
+                        result.complete(prompt.dismiss())
                     }
+                    return result
                 }
             }
 
-            webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-                try {
-                    val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
-                    val req = DownloadManager.Request(Uri.parse(url)).apply {
-                        setMimeType(mimeType)
-                        addRequestHeader("User-Agent", userAgent)
-                        setTitle(fileName)
-                        setDescription("Downloading file...")
-                        setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                        try {
-                            setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
-                        } catch (_: SecurityException) {
-                            setDestinationInExternalFilesDir(this@WorkspaceActivity, Environment.DIRECTORY_DOWNLOADS, fileName)
-                        }
-                    }
-                    val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                    dm.enqueue(req)
-                    Toast.makeText(this, "Downloading: $fileName", Toast.LENGTH_SHORT).show()
-                } catch (e: Exception) {
-                    Toast.makeText(this, "Download failed", Toast.LENGTH_SHORT).show()
-                }
-            }
+            session.open(runtime)
+            geckoView.setSession(session)
+            session.loadUri(startUrl)
 
-            webView.layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-            )
-            card.addView(webView)
-            webView.loadUrl(startUrl)
-
+            card.addView(geckoView)
             tabCards.add(card)
-            webViews.add(webView)
+            geckoViews.add(geckoView)
+            geckoSessions.add(session)
             currentRow?.addView(card)
         }
     }
@@ -485,7 +491,7 @@ class WorkspaceActivity : AppCompatActivity() {
     private fun toggleMaximize(index: Int) {
         if (maximizedIndex == index) {
             maximizedIndex = null
-            val normalHeight = if (threadCount == 1) dp(560) else dp(370)
+            val normalHeight = if (threadCount == 1) dp(560) else dp(380)
             for (r in 0 until gridContainer.childCount) {
                 gridContainer.getChildAt(r).visibility = View.VISIBLE
             }
@@ -517,7 +523,7 @@ class WorkspaceActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadInputUrl(webView: WebView, raw: String) {
+    private fun loadInputUrl(session: GeckoSession, raw: String) {
         val q = raw.trim()
         if (q.isEmpty()) return
         val target = when {
@@ -525,37 +531,7 @@ class WorkspaceActivity : AppCompatActivity() {
             q.contains(".") && !q.contains(" ") -> "https://$q"
             else -> "https://www.google.com/search?q=${Uri.encode(q)}"
         }
-        webView.loadUrl(target)
-    }
-
-    private fun injectMatchingScripts(webView: WebView?, url: String) {
-        val scripts = StorageManager.getScripts(this, moduleKey)
-        scripts.forEach { s ->
-            val target = s.targetSite.trim()
-                .removePrefix("https://")
-                .removePrefix("http://")
-                .trimEnd('/')
-            if (s.enabled && target.isNotEmpty() && url.contains(target, ignoreCase = true)) {
-                webView?.evaluateJavascript(s.code, null)
-            }
-        }
-    }
-
-    @SuppressLint("RequiresFeature")
-    private fun applySavedProxyIfEnabled() {
-        if (!StorageManager.isProxyOn(this)) return
-        val h = StorageManager.getProxyHost(this)
-        val p = StorageManager.getProxyPort(this)
-        if (h.isNotEmpty() && p.isNotEmpty() && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-            try {
-                val cfg = ProxyConfig.Builder().addProxyRule("$h:$p").build()
-                ProxyController.getInstance().setProxyOverride(
-                    cfg,
-                    Executor { cmd -> runOnUiThread(cmd) },
-                    Runnable {}
-                )
-            } catch (_: Exception) {}
-        }
+        session.loadUri(target)
     }
 
     private fun navBtn(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
@@ -573,14 +549,23 @@ class WorkspaceActivity : AppCompatActivity() {
 
     private fun stopAndClose() {
         StorageManager.setModuleRunning(this, moduleKey, false)
-        webViews.forEach { it.destroy() }
+        cleanupSessions()
         finish()
     }
 
-    override fun onDestroy() {
-        webViews.forEach {
-            try { it.destroy() } catch (_: Exception) {}
+    private fun cleanupSessions() {
+        geckoViews.forEach {
+            try { it.releaseSession() } catch (_: Exception) {}
         }
+        geckoSessions.forEach {
+            try { it.close() } catch (_: Exception) {}
+        }
+        geckoViews.clear()
+        geckoSessions.clear()
+    }
+
+    override fun onDestroy() {
+        cleanupSessions()
         super.onDestroy()
     }
 }
