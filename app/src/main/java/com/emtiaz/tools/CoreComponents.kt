@@ -1,13 +1,18 @@
 package com.emtiaz.tools
 
-import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.view.Choreographer
 import android.view.View
-import android.view.animation.LinearInterpolator
 import org.json.JSONArray
 import org.json.JSONObject
+import org.mozilla.geckoview.*
+import java.io.File
+import java.io.FileOutputStream
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.random.Random
@@ -25,6 +30,11 @@ data class AccountItem(
     var name: String,
     var note: String,
     var active: Boolean
+)
+
+data class AddonItem(
+    val id: String,
+    var name: String
 )
 
 object StorageManager {
@@ -56,6 +66,13 @@ object StorageManager {
 
     fun setThreads(ctx: Context, module: String, count: Int) {
         prefs(ctx).edit().putInt("threads_$module", count.coerceIn(1, 10)).apply()
+    }
+
+    fun isDesktopMode(ctx: Context, module: String): Boolean =
+        prefs(ctx).getBoolean("desktop_$module", false)
+
+    fun setDesktopMode(ctx: Context, module: String, desktop: Boolean) {
+        prefs(ctx).edit().putBoolean("desktop_$module", desktop).apply()
     }
 
     fun isModuleRunning(ctx: Context, module: String): Boolean =
@@ -100,6 +117,30 @@ object StorageManager {
         prefs(ctx).edit().putString("scripts_$module", arr.toString()).apply()
     }
 
+    fun getAddons(ctx: Context, module: String): MutableList<AddonItem> {
+        val raw = prefs(ctx).getString("addons_$module", "[]") ?: "[]"
+        val list = mutableListOf<AddonItem>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(AddonItem(o.optString("id"), o.optString("name")))
+            }
+        } catch (_: Exception) {}
+        return list
+    }
+
+    fun saveAddons(ctx: Context, module: String, list: List<AddonItem>) {
+        val arr = JSONArray()
+        list.forEach { a ->
+            arr.put(JSONObject().apply {
+                put("id", a.id)
+                put("name", a.name)
+            })
+        }
+        prefs(ctx).edit().putString("addons_$module", arr.toString()).apply()
+    }
+
     fun getAccounts(ctx: Context, module: String): MutableList<AccountItem> {
         val raw = prefs(ctx).getString("accounts_$module", "[]") ?: "[]"
         val list = mutableListOf<AccountItem>()
@@ -134,6 +175,149 @@ object StorageManager {
     }
 }
 
+object GeckoRuntimeHolder {
+    private var runtime: GeckoRuntime? = null
+    private var helperInstalled = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile var currentModule: String = "meta_ai"
+    @Volatile var currentZoom: Double = 0.75
+
+    fun ensureReady(ctx: Context): GeckoRuntime {
+        val appCtx = ctx.applicationContext
+        val rt = runtime ?: synchronized(this) {
+            runtime ?: GeckoRuntime.create(
+                appCtx,
+                GeckoRuntimeSettings.Builder()
+                    .automaticFontSizeAdjustment(false)
+                    .fontInflation(false)
+                    .fontSizeFactor(0.75f)
+                    .build()
+            ).also {
+                runtime = it
+                setupExtensions(it, appCtx)
+            }
+        }
+        if (!helperInstalled) {
+            setupExtensions(rt, appCtx)
+        }
+        return rt
+    }
+
+    private fun setupExtensions(rt: GeckoRuntime, appCtx: Context) {
+        helperInstalled = true
+        rt.webExtensionController.setPromptDelegate(object : WebExtensionController.PromptDelegate {
+            override fun onInstallPromptRequest(
+                extension: WebExtension,
+                permissions: Array<String>,
+                origins: Array<String>,
+                dataCollectionPermissions: Array<String>
+            ): GeckoResult<WebExtension.PermissionPromptResponse> {
+                return GeckoResult.fromValue(
+                    WebExtension.PermissionPromptResponse(true, true, false)
+                )
+            }
+        })
+
+        rt.webExtensionController
+            .ensureBuiltIn("resource://android/assets/extensions/emtiaz_helper/", "helper@emtiaz.tools")
+            .accept(
+                { ext ->
+                    ext?.setMessageDelegate(object : WebExtension.MessageDelegate {
+                        override fun onMessage(
+                            nativeApp: String,
+                            message: Any,
+                            sender: WebExtension.MessageSender
+                        ): GeckoResult<Any>? {
+                            val obj = message as? JSONObject ?: return null
+                            val type = obj.optString("type")
+                            if (type == "get_proxy") {
+                                val res = JSONObject().apply {
+                                    put("enabled", StorageManager.isProxyOn(appCtx))
+                                    put("host", StorageManager.getProxyHost(appCtx))
+                                    put("port", StorageManager.getProxyPort(appCtx).toIntOrNull() ?: 0)
+                                }
+                                return GeckoResult.fromValue(res)
+                            }
+                            if (type == "get_page_config") {
+                                val pageUrl = obj.optString("url", "")
+                                val scriptsArr = JSONArray()
+                                StorageManager.getScripts(appCtx, currentModule).forEach { s ->
+                                    val target = s.targetSite.trim()
+                                        .removePrefix("https://")
+                                        .removePrefix("http://")
+                                        .trimEnd('/')
+                                    if (s.enabled && target.isNotEmpty() && pageUrl.contains(target, ignoreCase = true)) {
+                                        scriptsArr.put(s.code)
+                                    }
+                                }
+                                val res = JSONObject().apply {
+                                    put("zoom", currentZoom)
+                                    put("scripts", scriptsArr)
+                                }
+                                return GeckoResult.fromValue(res)
+                            }
+                            return null
+                        }
+                    }, "emtiaz_helper")
+                },
+                { _ -> helperInstalled = false }
+            )
+    }
+
+    fun installXpiUrl(ctx: Context, xpiUrl: String, onDone: (AddonItem?) -> Unit, onErr: (String) -> Unit) {
+        val rt = ensureReady(ctx)
+        rt.webExtensionController.install(xpiUrl.trim()).accept(
+            { ext ->
+                mainHandler.post {
+                    if (ext != null) {
+                        val name = ext.metaData.name?.takeIf { it.isNotBlank() } ?: ext.id
+                        onDone(AddonItem(ext.id, name))
+                    } else {
+                        onErr("Install failed")
+                    }
+                }
+            },
+            { err ->
+                mainHandler.post { onErr(err?.message ?: "Install error") }
+            }
+        )
+    }
+
+    fun installXpiUri(ctx: Context, contentUri: Uri, onDone: (AddonItem?) -> Unit, onErr: (String) -> Unit) {
+        Thread {
+            try {
+                val dest = File(ctx.cacheDir, "addon_${System.currentTimeMillis()}.xpi")
+                ctx.contentResolver.openInputStream(contentUri)?.use { input ->
+                    FileOutputStream(dest).use { output -> input.copyTo(output) }
+                } ?: throw IllegalStateException("Cannot read file")
+                val fileUrl = Uri.fromFile(dest).toString()
+                mainHandler.post { installXpiUrl(ctx, fileUrl, onDone, onErr) }
+            } catch (e: Exception) {
+                mainHandler.post { onErr(e.message ?: "File read error") }
+            }
+        }.start()
+    }
+
+    fun uninstallAddon(ctx: Context, extId: String, onDone: () -> Unit) {
+        val rt = ensureReady(ctx)
+        rt.webExtensionController.list().accept(
+            { list ->
+                val target = list?.find { it.id == extId }
+                if (target != null) {
+                    rt.webExtensionController.uninstall(target).accept(
+                        { mainHandler.post(onDone) },
+                        { mainHandler.post(onDone) }
+                    )
+                } else {
+                    mainHandler.post(onDone)
+                }
+            },
+            { mainHandler.post(onDone) }
+        )
+    }
+}
+
 fun Context.dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
 fun makeRoundedBg(colorStart: Int, colorEnd: Int, radiusPx: Float, strokeColor: Int = 0, strokeWidth: Int = 0): GradientDrawable {
@@ -148,12 +332,15 @@ fun makeRoundedBg(colorStart: Int, colorEnd: Int, radiusPx: Float, strokeColor: 
 
 class EngineLogoView(context: Context) : View(context) {
     private var gearAngle = 0f
+    private var lastFrameNs = 0L
+    private var running = false
+
     private data class Spark(var angle: Float, var dist: Float, var speed: Float, var size: Float, var alpha: Int)
     private val sparks = List(18) {
         Spark(
             angle = Random.nextFloat() * 360f,
             dist = Random.nextFloat(),
-            speed = 0.015f + Random.nextFloat() * 0.025f,
+            speed = 0.7f + Random.nextFloat() * 1.1f,
             size = 2.5f + Random.nextFloat() * 4f,
             alpha = 180 + Random.nextInt(75)
         )
@@ -178,30 +365,36 @@ class EngineLogoView(context: Context) : View(context) {
         color = Color.parseColor("#38BDF8")
     }
 
-    private val animator = ValueAnimator.ofFloat(0f, 360f).apply {
-        duration = 4500L
-        repeatCount = ValueAnimator.INFINITE
-        interpolator = LinearInterpolator()
-        addUpdateListener {
-            gearAngle = it.animatedValue as Float
-            sparks.forEach { sp ->
-                sp.dist += sp.speed
-                if (sp.dist > 1f) {
-                    sp.dist = 0f
-                    sp.angle = Random.nextFloat() * 360f
+    private val frameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!running) return
+            if (lastFrameNs != 0L) {
+                val dt = ((frameTimeNanos - lastFrameNs) / 1_000_000_000f).coerceAtMost(0.05f)
+                gearAngle = (gearAngle + 85f * dt) % 360f
+                sparks.forEach { sp ->
+                    sp.dist += sp.speed * dt
+                    if (sp.dist > 1f) {
+                        sp.dist = 0f
+                        sp.angle = Random.nextFloat() * 360f
+                    }
                 }
+                invalidate()
             }
-            invalidate()
+            lastFrameNs = frameTimeNanos
+            Choreographer.getInstance().postFrameCallback(this)
         }
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (!animator.isStarted) animator.start()
+        running = true
+        lastFrameNs = 0L
+        Choreographer.getInstance().postFrameCallback(frameCallback)
     }
 
     override fun onDetachedFromWindow() {
-        animator.cancel()
+        running = false
+        Choreographer.getInstance().removeFrameCallback(frameCallback)
         super.onDetachedFromWindow()
     }
 
@@ -214,7 +407,6 @@ class EngineLogoView(context: Context) : View(context) {
         val gearInnerR = gearOuterR * 0.78f
         val coreR = gearInnerR * 0.78f
 
-        // Fire spark glow halo
         glowPaint.shader = RadialGradient(
             cx, cy, maxR,
             intArrayOf(Color.parseColor("#55FF5500"), Color.parseColor("#22FF9900"), Color.TRANSPARENT),
@@ -223,7 +415,6 @@ class EngineLogoView(context: Context) : View(context) {
         )
         canvas.drawCircle(cx, cy, maxR, glowPaint)
 
-        // Shooting engine sparks around gear
         sparks.forEach { sp ->
             val rad = Math.toRadians(sp.angle.toDouble())
             val r = gearInnerR + (maxR - gearInnerR) * sp.dist
@@ -234,7 +425,6 @@ class EngineLogoView(context: Context) : View(context) {
             canvas.drawCircle(sx, sy, sp.size * (1f - sp.dist * 0.5f), sparkPaint)
         }
 
-        // Rotating metallic gear wheel
         canvas.save()
         canvas.rotate(gearAngle, cx, cy)
         gearPaint.shader = LinearGradient(
@@ -257,12 +447,10 @@ class EngineLogoView(context: Context) : View(context) {
         canvas.drawCircle(cx, cy, gearInnerR, gearPaint)
         canvas.restore()
 
-        // Inner fiery metallic rim & core
         rimPaint.color = Color.parseColor("#FF6B00")
         canvas.drawCircle(cx, cy, coreR + 3f, rimPaint)
         canvas.drawCircle(cx, cy, coreR, corePaint)
 
-        // Static crisp ET letters in center
         val textSize = coreR * 0.92f
         textPaintE.textSize = textSize
         textPaintT.textSize = textSize
@@ -273,7 +461,9 @@ class EngineLogoView(context: Context) : View(context) {
 }
 
 class ShimmerTitleView(context: Context) : View(context) {
-    private var shimmerX = -0.5f
+    private var shimmerX = -0.4f
+    private var lastFrameNs = 0L
+    private var running = false
     private val part1 = "EMTIAZ "
     private val part2 = "TOOLS"
 
@@ -290,23 +480,30 @@ class ShimmerTitleView(context: Context) : View(context) {
         letterSpacing = 0.08f
     }
 
-    private val anim = ValueAnimator.ofFloat(-0.4f, 1.4f).apply {
-        duration = 2400L
-        repeatCount = ValueAnimator.INFINITE
-        interpolator = LinearInterpolator()
-        addUpdateListener {
-            shimmerX = it.animatedValue as Float
-            invalidate()
+    private val frameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!running) return
+            if (lastFrameNs != 0L) {
+                val dt = ((frameTimeNanos - lastFrameNs) / 1_000_000_000f).coerceAtMost(0.05f)
+                shimmerX += 0.75f * dt
+                if (shimmerX > 1.4f) shimmerX = -0.4f
+                invalidate()
+            }
+            lastFrameNs = frameTimeNanos
+            Choreographer.getInstance().postFrameCallback(this)
         }
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (!anim.isStarted) anim.start()
+        running = true
+        lastFrameNs = 0L
+        Choreographer.getInstance().postFrameCallback(frameCallback)
     }
 
     override fun onDetachedFromWindow() {
-        anim.cancel()
+        running = false
+        Choreographer.getInstance().removeFrameCallback(frameCallback)
         super.onDetachedFromWindow()
     }
 
